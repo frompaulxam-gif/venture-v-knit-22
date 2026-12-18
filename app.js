@@ -388,7 +388,7 @@ function zoom(x=.5,y=.5){let native=canvas.classList.toggle('native');$('zoom').
 $('zoom').onclick=()=>zoom();big.onclick=e=>{let b=big.getBoundingClientRect();zoom((e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height)};$('close').onclick=()=>dialog.close();dialog.onclose=()=>big.removeAttribute('src');
 async function saved(){
  $('actions').hidden=$('notes').hidden=true;$('bar').replaceChildren();link($('bar'),'Back to review',reviewHref);let reload=make($('bar'),'button','Refresh','link');reload.onclick=()=>location.reload();g.className='results';make(g,'h1','Saved answers');let rows;try{rows=(await readVotes()).rows}catch{make(g,'p','Could not check answers. Refresh to try again.','intro');return}
- if(!rows.length)make(g,'p','No answers saved yet.','intro');
+ if(rows.length)bindCopy(()=>rows);else make(g,'p','No answers saved yet.','intro');
  for(let r of rows){let sec=make(g,'section');make(sec,'h2',r.name);make(sec,'small',new Date(r.ts).toLocaleString('en-GB'));make(sec,'h3',['K','F','X','-'].map(k=>words[k]+' '+r.answers.filter(v=>v===k).length).join(' · '));
  if(r.overall)make(sec,'p',r.overall,'overall');let tab=make(sec,'table'),tr=make(tab,'tr');for(let h of ['Image','Choice','Note'])make(tr,'th',h);
  r.ids.forEach((id,i)=>{let s=byId.get(id);if(!s)return;let row=make(tab,'tr');link(make(row,'td'),title(s),reviewHref+'&view=pair-'+id);make(row,'td',words[r.answers[i]]);make(row,'td',r.notes[id]||'')})
@@ -403,10 +403,71 @@ function init(){
  for(let input of ['name','overall']){$(input).value=state[input];$(input).oninput=()=>{state[input]=$(input).value;persist(input)}}
  let entry=()=>({name:state.name.trim()||'Anonymous',ts:new Date().toISOString(),ids:keyOrder,answers:keyOrder.map(verdict),notes:state.notes,overall:state.overall});
 
- $('copy').onclick=async()=>{let r=entry(),t=['Venture Archives · V knit · Baggy trousers',r.name,...items.filter(s=>verdict(s.id)!=='-'||r.notes[s.id]).map(s=>title(s)+' · '+words[verdict(s.id)]+(r.notes[s.id]?' · '+r.notes[s.id]:'')),r.overall].join('\n');
- try{await navigator.clipboard.writeText(t);$('notice').textContent='Answers copied.';$('manual').hidden=true}catch{$('manual').value=t;$('manual').hidden=false;$('manual').select();$('notice').textContent='Copy the selected text below.'}};
+ bindCopy(()=>[entry()]);
  display();requestAnimationFrame(()=>navigate(new URLSearchParams(location.hash.slice(1)).get('view')))
 }
+// Only format displayed answer fields. The sync envelope and link targets stay private.
+function cleanCopy(value){
+ let s=String(value??'')
+ for(const privateValue of [secret,model.store,model.store.split('/').pop()]){
+  if(privateValue)s=s.split(privateValue).join('[removed]')
+ }
+ return s.replace(/(?:[a-z][a-z\d+.\-]*:\/\/|www\.|(?:mailto|data|applenotes|blob):|(?:[a-z\d-]+\.)+[a-z]{2,}(?=\/|\?|#)|\/\/|https?%3a%2f%2f)[^\s<>]*/gi,'[link removed]')
+  .replace(/(?:[?#&]|\b)(?:k|[\w-]*(?:key|token|secret|password|signature|credential|authorization))["']?\s*(?::|=|%3d)\s*["']?(?:bearer\s+)?[^\s&"']+/ig,'[removed]')
+  .replace(/\bbearer\s+\S+|\b[a-f\d]{32,}\b|[a-z\d_-]{28,}(?:\.[a-z\d_-]+)*/gi,'[removed]')
+  .trim()
+}
+function copyText(rows){
+ const mode=results?'Saved answers':$('sync').dataset.phase==='saved'?'Saved answers':'Current answers on this device'
+ const lines=['⭐[22] Venture Archives · D · V knit','Baggy trousers · '+mode]
+ for(const r of rows){
+  lines.push('',cleanCopy(r.name)||'Anonymous')
+  r.ids.forEach((id,i)=>{
+   const s=byId.get(id)
+   if(!s)return
+   const score=r.scores?.[id]??r.scores?.[i],note=cleanCopy(r.notes[id])
+   let line=title(s)+' · '+words[r.answers[i]]+' ['+id+']'
+   if(typeof score==='number'||typeof score==='string'&&score.trim())line+=' · Score '+cleanCopy(score)
+   lines.push(line)
+   if(note)lines.push('  '+note.replace(/\n/g,'\n  '))
+  })
+  const overall=cleanCopy(r.overall)
+  if(overall)lines.push('Overall · '+overall)
+ }
+ return lines.join('\n')
+}
+function bindCopy(getRows){
+ const controls=results?[$('copyTop')]:[$('copyTop'),$('copy')]
+ const modal=$('copyDialog'),field=$('manual')
+ let reset
+ function selectText(){
+  field.focus()
+  field.select()
+  field.setSelectionRange(0,field.value.length)
+  field.scrollTop=0
+ }
+ function label(message){for(const control of controls)control.textContent=message}
+ async function copy(){
+  const text=copyText(getRows())
+  clearTimeout(reset)
+  try{
+   await navigator.clipboard.writeText(text)
+   label('Copied')
+   reset=setTimeout(()=>label('Copy answers'),2200)
+  }catch{
+   label('Copy answers')
+   field.value=text
+   field.hidden=false
+   if(!modal.open)modal.showModal()
+   selectText()
+  }
+ }
+ $('selectText').onclick=selectText
+ $('closeCopy').onclick=()=>modal.close()
+ modal.onclose=()=>{field.value='';field.hidden=true}
+ for(const control of controls){control.disabled=false;control.onclick=copy}
+}
+
 if(results)await saved();else {init();autoStart()}
 
 }
