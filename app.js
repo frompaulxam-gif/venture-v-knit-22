@@ -5,7 +5,7 @@ let key,model;
 const loc=['localhost','127.0.0.1'].includes(location.hostname);
 async function openBytes(b,id){return crypto.subtle.decrypt({name:'AES-GCM',iv:b.slice(0,12),additionalData:enc(id)},key,b.slice(12))}
 async function binary(id){
- const res=await fetch('media/'+id+'.bin',{referrerPolicy:'no-referrer'});
+ const res=await fetch('media/'+id+'.bin',{cache:'no-cache',referrerPolicy:'no-referrer'});
  if(!res.ok)throw Error('Load');
  return openBytes(await res.arrayBuffer(),id)
 }
@@ -16,28 +16,25 @@ async function seal(row){
 async function readVotes(){
  let db;
  if(loc) db=JSON.parse(localStorage.getItem('vknit22:testing')||'{"submissions":[]}');
- else for(let n=0;n<3;n++){
-  let ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),13000);
-  try{let res=await fetch(model.store,{cache:'no-store',signal:ctrl.signal,referrerPolicy:'no-referrer'});if(!res.ok)throw Error('Read');db=await res.json();break}
-  catch(e){if(n===2)throw e}finally{clearTimeout(timer)}
-  await new Promise(ok=>setTimeout(ok,600*(n+1)))
+ else {
+  let ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),8500);
+  try{let res=await fetch(model.store,{cache:'no-store',signal:ctrl.signal,referrerPolicy:'no-referrer'});if(!res.ok)throw Error('Read');db=await res.json()}
+  finally{clearTimeout(timer)}
  }
  if(!Array.isArray(db?.submissions))throw Error('Invalid ballot');
  let rows=await Promise.all(db.submissions.map(async x=>JSON.parse(str(await openBytes(Uint8Array.from(atob(x),v=>v.charCodeAt(0)),'vote')))));
  if(!rows.every(r=>typeof r?.name==='string'&&r.ids?.join()===model.arr.map(t=>t.id).join()&&Array.isArray(r.answers)&&/^[KFX-]{4}$/.test(r.answers.join(''))&&r.notes&&typeof r.ts==='string'))throw Error('Invalid submission');
  return {db,rows}
 }
-async function submit(row){
- const {db,rows}=await readVotes(),low=x=>x.name.trim().toLowerCase();
- const keep=(_,i)=>low(rows[i])!==low(row),prior=rows.filter(keep);
- db.submissions=db.submissions.filter(keep);db.submissions.unshift(await seal(row));
- if(loc)localStorage.setItem('vknit22:testing',JSON.stringify(db));
- else {
- let ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),20000);
- try{await fetch(model.store,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(db),signal:ctrl.signal,referrerPolicy:'no-referrer'})}catch{}finally{clearTimeout(timer)}
- }
- let again=await readVotes();
- if(![row,...prior].every(r=>again.rows.some(t=>JSON.stringify(t)===JSON.stringify(r))))throw Error('Unconfirmed')
+async function writeVotes(data){
+ if(loc){localStorage.setItem('vknit22:testing',JSON.stringify(data));return}
+ const controller=new AbortController()
+ const timer=setTimeout(()=>controller.abort(),15000)
+ try{
+  const response=await fetch(model.store,{method:'POST',credentials:'omit',referrerPolicy:'no-referrer',
+   cache:'no-store',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+  if(!response.ok)throw Error('Write failed')
+ }finally{clearTimeout(timer)}
 }
 async function photo(item,crop){
  let b=await binary(item.media),img=new Image();item.web=URL.createObjectURL(new Blob([b],{type:'image/png'}));img.src=item.web;await img.decode();
@@ -74,17 +71,270 @@ async function app(){
 
 const $=x=>document.getElementById(x),make=(p,tag,s='',cls='')=>{let e=document.createElement(tag);if(s)e.textContent=s;if(cls)e.className=cls;p.append(e);return e},items=model.arr,byId=new Map(items.map(s=>[s.id,s])),g=$('gallery'),url=s=>s.web;
 const K='paulqc:venture-knit-22:v1',opts=new URL(location.href).searchParams,results=onResults,words={K:'Keep',F:'Flag',X:'Kill','-':'Open'};
-function read(k,f){try{return JSON.parse(localStorage.getItem(k))||f}catch{return f}}
-function write(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch{$('alert').textContent='Storage unavailable. Use Copy answers before leaving.';return false}}
-const draft=read(K,null),state=draft||{answers:{},notes:{},name:'',overall:''},seed=opts.get('votes');
-if(!draft&&seed?.length===items.length&&/^[KFX-]+$/.test(seed)){items.forEach((s,i)=>state.answers[s.id]=seed[i]);write(K,state)}
+// This code runs inside app(). Keep the original key, IDs and encrypted row format.
+const empty=()=>({answers:{},notes:{},overall:'',name:''})
+const newID=()=>crypto.randomUUID()
+const who=s=>s.trim().toLowerCase()||'anonymous'
+const fields=['name','overall',...items.flatMap(({id})=>[id,'note/'+id])]
+const flat=s=>Object.fromEntries(fields.map(f=>[f,f==='name'||f==='overall'?s[f]||'':f.startsWith('note/')?s.notes?.[f.slice(5)]||'':s.answers?.[f]||'-']))
+const inflate=f=>({name:f.name,overall:f.overall,answers:Object.fromEntries(items.map(({id})=>[id,f[id]])),notes:Object.fromEntries(items.filter(({id})=>f['note/'+id]).map(({id})=>[id,f['note/'+id]]))})
+const blank=flat(empty()), changed=(a,b)=>fields.filter(f=>a[f]!==b[f])
+function unpack(r){
+ if(!r)return blank
+ const a=r.rawChoices||r.answers
+ return flat({name:r.name==='Anonymous'?'':r.name,overall:r.overall,notes:r.notes,answers:Object.fromEntries(r.ids.map((id,i)=>[id,a[i]]))})
+}
+function record(values,id){
+ const s=inflate(values),rawChoices=items.map(t=>s.answers[t.id])
+ return {rid:id,change:newID(),name:s.name.trim()||'Anonymous',ts:new Date().toISOString(),ids:items.map(t=>t.id),rawChoices,
+   answers:items.map((t,i)=>s.notes[t.id]?.trim()&&rawChoices[i]!=='X'?'F':rawChoices[i]),notes:s.notes,overall:s.overall}
+}
+let memory=null,localOK=true,readOnly=false
+function load(){
+ if(memory&&!localOK)return memory
+ let raw
+ try{raw=localStorage.getItem(K)}catch{localOK=false;return memory}
+ if(!raw)return memory
+ try{
+  const d=JSON.parse(raw)
+  if(!d||!d.answers||!d.notes)throw Error()
+  return d
+ }catch{readOnly=true;localOK=false;return memory}
+}
+const initial=results?null:load()
+let doc=initial||empty()
+const state=inflate(flat(doc))
+function store(next){
+ memory=doc=next
+ if(readOnly)return
+ try{localStorage.setItem(K,JSON.stringify(next));localOK=true}catch{localOK=false}
+}
+function createMeta(s){
+ const data=flat(s),legacy=changed(data,blank)
+ return {id:null,had:false,known:false,base:blank,pending:Object.fromEntries(legacy.map(f=>[f,newID()])),legacy:!!legacy.length}
+}
+function envelope(d){
+ const sync=d._sync||createMeta(d)
+ return {data:flat(d),sync:JSON.parse(JSON.stringify(sync))}
+}
+function saveBox(box){
+ const d={...inflate(box.data),_sync:box.sync}
+ store(d)
+}
+function render(data){
+ const next=inflate(data)
+ Object.assign(state,next)
+ for(const id of ['overall','name']){
+  if($(id).value!==state[id])$(id).value=state[id]
+ }
+ for(const {id} of items){
+  const n=$('img-'+id)?.querySelector('textarea')
+  if(!n)continue
+  const value=state.notes[id]||''
+  if(n.value!==value){n.value=value;if(value)n.closest('details').open=true}
+ }
+ refresh()
+}
+function report(short,long=short,kind='pending'){
+ const label=$('sync')
+ label.textContent=short
+ label.dataset.phase=kind
+ label.title=long
+ $('notice').textContent=long
+}
+function notSent(){
+ if(!localOK)return report('Not saved','Device storage unavailable. Keep this page open or use Copy answers.','failed')
+ report(navigator.onLine===false?'Offline':'Retrying…','On this device only. Sync will retry automatically.','failed')
+}
+function queued(){
+ if(!localOK||navigator.onLine===false)return notSent()
+ report('Saving…','Saved on this device. Sync pending.')
+}
+let timer,running=false,again=false,retry=1200
+function plan(delay=400){
+ clearTimeout(timer)
+ timer=setTimeout(flush,delay)
+}
+function persist(field){
+ const box=envelope(load()||doc)
+ const value=flat(state)[field]
+ // Save only the edited field so a background tab cannot replace another tab's draft.
+ box.data[field]=value
+ box.sync.pending[field]=newID()
+ saveBox(box)
+ $('manual').hidden=true
+ refresh()
+ queued()
+ plan(field==='name'?850:320)
+}
+function locate(rows,box){
+ const m=box.sync
+ let i=m.id?rows.findIndex(r=>r.rid===m.id):-1
+ if(i<0&&m.attempt)i=rows.findIndex(r=>r.change===m.attempt.change)
+ if(i<0&&!m.id){
+  const label=m.known?m.base.name:box.data.name
+  i=rows.findIndex(r=>who(r.name)===who(label))
+ }
+ return i
+}
+function conflictUI(box,remote,keys,why){
+ const alert=$('alert')
+ alert.replaceChildren()
+ report('Check changes','A different version exists. Your draft is still here.','conflict')
+ make(alert,'p',why||'This device and the saved review differ. Choose which changes to keep.')
+ for(const f of keys){
+  const t=byId.get(f.replace(/^note\//,''))
+  const show=v=>byId.has(f)?words[v]:v||'Empty'
+  let name=t?title(t)+(f.startsWith('note/')?' · Note':''):f==='name'?'Name':'Overall notes'
+  make(alert,'b',name)
+  make(alert,'p','Saved · '+show(remote[f]))
+  make(alert,'p','This device · '+show(box.data[f]))
+ }
+ for(const useLocal of [false,true]){
+  const b=make(alert,'button',useLocal?'Use device changes':'Use saved changes')
+  b.onclick=()=>{
+   const latest=envelope(load()||doc)
+   for(const f of keys){
+    if(latest.sync.pending[f]!==box.sync.pending[f]){plan(0);return}
+   }
+   for(const f of keys){
+    latest.sync.base[f]=remote[f]
+    if(latest.sync.held)delete latest.sync.held[f]
+    if(!useLocal){latest.data[f]=remote[f];delete latest.sync.pending[f]}
+   }
+   latest.sync.legacy=false
+   latest.sync.known=true
+   saveBox(latest);render(latest.data);alert.replaceChildren();queued();plan(0)
+  }
+ }
+}
+function serverMissing(message){
+ $('alert').textContent=message
+ report('Check changes','The device copy is retained. No remote answer was replaced.','conflict')
+}
+function finish(box,remote,row){
+ box.sync.base=remote
+ box.sync.known=true
+ box.sync.legacy=false
+ box.sync.had=!!row
+ box.sync.id=row?.rid||null
+ delete box.sync.held
+ delete box.sync.attempt
+ saveBox(box);render(box.data)
+ $('alert').replaceChildren()
+ if(Object.keys(box.sync.pending).length){queued();again=true}
+ else if(!localOK)report(row?'Saved online':'Storage off','Device storage is unavailable. Keep this page open during edits.',row?'saved':'failed')
+ else if(row)report('Saved','All changes saved online.','saved')
+ else report('Autosave on','Changes save automatically.','ready')
+}
+async function transact(){
+ if(readOnly)return serverMissing('This device has an unreadable draft. Copy your answers before leaving.')
+ const current=await readVotes()
+ const {db,rows}=current,box=envelope(load()||doc),m=box.sync
+ const captured={...m.pending}
+ const position=locate(rows,box),row=rows[position],remote=unpack(row)
+ if(rows.filter(r=>who(r.name)===who(row?.name||box.data.name)).length>1)return serverMissing('Several saved entries have this name. They have been left unchanged.')
+ if(m.had&&!row)return serverMissing('The saved entry changed or was removed. The device copy is safe.')
+ if(row&&m.attempt?.change&&m.attempt.change===row.change){
+  // A previous POST may have succeeded after the page closed or its response was lost.
+  for(const f of fields)if(m.pending[f]===m.attempt.pending[f]){
+   delete m.pending[f];box.data[f]=remote[f]
+  }
+  finish(box,remote,row);return
+ }
+ if(m.legacy&&row){
+  // Old manual drafts carry no base revision. Never infer that they postdate a server row.
+  const sameEffective=items.every((t,i)=>row.answers[i]===(box.data['note/'+t.id]?.trim()&&box.data[t.id]!=='X'?'F':box.data[t.id]))
+  if(sameEffective&&!row.rawChoices){
+   for(const t of items)if(box.data['note/'+t.id]===remote['note/'+t.id])remote[t.id]=box.data[t.id]
+  }
+  for(const f of changed(box.data,remote))m.pending[f]??=newID()
+ }
+ const collisions=[]
+ for(const f of fields){
+  if(!m.pending[f]||box.data[f]===remote[f]){
+   box.data[f]=remote[f];delete m.pending[f]
+  }else if(row&&(m.legacy||m.held?.[f]||remote[f]!==m.base[f]))collisions.push(f)
+ }
+ if(collisions.length){
+  m.held=Object.fromEntries(collisions.map(f=>[f,true]))
+  m.id=row.rid||null
+  m.had=true
+  m.known=true
+  for(const f of fields)if(!collisions.includes(f)||f==='name')m.base[f]=remote[f]
+  m.legacy=false
+  saveBox(box);render(box.data);conflictUI(box,remote,collisions);return
+ }
+ if(!Object.keys(m.pending).length){finish(box,remote,row);return}
+ if(rows.some((r,i)=>i!==position&&who(r.name)===who(box.data.name)))return serverMissing('That name already has saved answers. Choose a different name to keep both.')
+ queued()
+ const outgoing=record(box.data,row?.rid||m.id||newID())
+ const blob=await seal(outgoing)
+ // The store replaces a document. Recheck the complete source immediately before writing.
+ const newer=await readVotes()
+ if(JSON.stringify(db)!==JSON.stringify(newer.db)){again=true;return}
+ const now=envelope(load()||doc)
+ if(JSON.stringify(now.sync.pending)!==JSON.stringify(captured)){again=true;return}
+ const prior=db.submissions.filter((_,i)=>i!==position)
+ now.sync.attempt={change:outgoing.change,pending:captured}
+ saveBox(now)
+ await writeVotes({...db,submissions:[blob,...prior]})
+ const verified=await readVotes()
+ const accepted=verified.rows.find(r=>r.change===outgoing.change)
+ if(!accepted||!verified.db.submissions.includes(blob)||!prior.every(x=>verified.db.submissions.includes(x)))throw Error('Unconfirmed')
+ const latest=envelope(load()||doc),confirmed=unpack(accepted)
+ for(const f of fields)if(latest.sync.pending[f]===captured[f]){
+  delete latest.sync.pending[f];latest.data[f]=confirmed[f]
+ }
+ finish(latest,confirmed,accepted)
+}
+async function flush(){
+ clearTimeout(timer)
+ if(running){again=true;return}
+ if(navigator.onLine===false){notSent();return}
+ running=true;again=false
+ try{
+  if(navigator.locks?.request)await navigator.locks.request(K+':sync',transact)
+  else await transact()
+  retry=1200
+ }catch{
+  notSent();plan(retry);retry=Math.min(30000,retry*2)
+ }finally{running=false;if(again)plan(180)}
+}
+function autoStart(){
+ if(initial&&!initial._sync){
+  try{if(!localStorage.getItem(K+':legacy'))localStorage.setItem(K+':legacy',JSON.stringify(initial))}catch{}
+ }
+ if(initial&&!initial._sync)saveBox(envelope(initial))
+ const old=new URL(location.href)
+ if(old.searchParams.has('votes')){
+  old.searchParams.delete('votes');history.replaceState(null,'',old)
+ }
+ $('sync').onclick=()=>{if($('alert').textContent)$('alert').scrollIntoView();else flush()}
+ window.addEventListener('online',()=>plan(0))
+ window.addEventListener('offline',()=>{if(Object.keys(envelope(doc).sync.pending).length)notSent()})
+ window.addEventListener('pageshow',e=>{if(e.persisted)plan(0)})
+ window.addEventListener('storage',e=>{if(e.key===K&&e.newValue){
+  const b=envelope(load()||doc);render(b.data)
+  if(Object.keys(b.sync.pending).length){queued();plan(1100)}
+  else if(b.sync.had){$('alert').replaceChildren();report('Saved','All changes saved online.','saved')}
+ }})
+ document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden)plan(0)
+  else if(Object.keys(envelope(doc).sync.pending).length)flush()
+ })
+ if(Object.keys(envelope(doc).sync.pending).length)queued()
+ else report('Checking…','Checking saved answers.')
+ flush()
+}
+
 const verdict=id=>state.notes[id]?.trim()&&state.answers[id]!=='X'?'F':state.answers[id]||'-',title=s=>[model.G[s.round],s.group,s.label].join(' / '),keyOrder=items.map(t=>t.id),link=(p,name,href,blank=false)=>{let a=make(p,'a',name);a.href=href;if(blank){a.target='_blank';a.rel='noopener'}return a};
 function refresh(){
  let total=items.filter(s=>verdict(s.id)!=='-').length;$('count').textContent=total+' / '+items.length;$('next').disabled=total===items.length;
  for(let b of g.querySelectorAll('[data-v]'))b.setAttribute('aria-pressed',verdict(b.closest('figure').dataset.item)===b.dataset.v);
  for(let e of g.querySelectorAll('[data-count]')){let list=items.filter(s=>s.round===e.dataset.count);e.textContent=list.filter(s=>verdict(s.id)!=='-').length+' / '+list.length+' reviewed'}
 }
-function persist(){write(K,state);$('feedback').textContent=$('notice').textContent='';$('manual').hidden=true;let u=new URL(location.href);u.searchParams.set('votes',keyOrder.map(verdict).join(''));try{history.replaceState(null,'',u)}catch{}refresh()}
+
 function showPic(s){
  let big=$('large'),canvas=big.parentNode;big.src=url(s);big.alt=title(s);$('viewerName').textContent=s.group+' · '+s.label;$('full').href=url(s);$('zoom').textContent='100%';canvas.classList.remove('native');document.querySelector('dialog').showModal();canvas.scrollTo(0,0)
 }
@@ -96,11 +346,11 @@ function card(grid,s,custom){
  let open=link(files,'Full size',url(s),true);open.title=s.width+' × '+s.height;
  if(s.master)link(files,'Master',url(s.master),true);
  let pick=make(cap,'div','','pick');pick.setAttribute('role','group');pick.setAttribute('aria-label',title(s));
- for(let key of ['K','F','X']){let b=make(pick,'button',words[key]);b.dataset.v=key;b.onclick=()=>{state.answers[s.id]=state.answers[s.id]===key?'-':key;persist()}}
+ for(let key of ['K','F','X']){let b=make(pick,'button',words[key]);b.dataset.v=key;b.onclick=()=>{state.answers[s.id]=state.answers[s.id]===key?'-':key;persist(s.id)}}
  let foot=make(cap,'div','','row'),det=make(foot,'details','','caption');det.style.flex='1';make(det,'summary','Note');let n=make(det,'textarea');n.rows=2;n.setAttribute('aria-label','Note for '+title(s));n.value=state.notes[s.id]||'';det.open=!!n.value;
- n.oninput=()=>{state.notes[s.id]=n.value;persist()};
+ n.oninput=()=>{state.notes[s.id]=n.value;persist('note/'+s.id)};
  let meta=make(foot,'div','','meta');meta.style.alignSelf='flex-start';meta.style.paddingTop='7px';if(s.source)link(meta,s.source.file.endsWith('.JPG')?'Camera':'Catalogue',url(s.source),true);
- let dl=link(meta,'Save',url(s));dl.download=s.id+'.png';
+ let dl=link(meta,'PNG',url(s));dl.download=s.id+'.png';
 }
 let details=false;
 function display(){
@@ -137,8 +387,8 @@ const dialog=document.querySelector('dialog'),canvas=document.querySelector('.ca
 function zoom(x=.5,y=.5){let native=canvas.classList.toggle('native');$('zoom').textContent=native?'Fit':'100%';canvas.scrollTo(x*big.clientWidth-canvas.clientWidth/2,y*big.clientHeight-canvas.clientHeight/2)}
 $('zoom').onclick=()=>zoom();big.onclick=e=>{let b=big.getBoundingClientRect();zoom((e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height)};$('close').onclick=()=>dialog.close();dialog.onclose=()=>big.removeAttribute('src');
 async function saved(){
- $('actions').hidden=$('notes').hidden=true;$('bar').replaceChildren();link($('bar'),'Back to review',reviewHref);let reload=make($('bar'),'button','Refresh','link');reload.onclick=()=>location.reload();g.className='results';make(g,'h1','Sent answers');let rows;try{rows=(await readVotes()).rows}catch{make(g,'p','Could not check answers. Refresh to try again.','intro');return}
- if(!rows.length)make(g,'p','No answers sent yet.','intro');
+ $('actions').hidden=$('notes').hidden=true;$('bar').replaceChildren();link($('bar'),'Back to review',reviewHref);let reload=make($('bar'),'button','Refresh','link');reload.onclick=()=>location.reload();g.className='results';make(g,'h1','Saved answers');let rows;try{rows=(await readVotes()).rows}catch{make(g,'p','Could not check answers. Refresh to try again.','intro');return}
+ if(!rows.length)make(g,'p','No answers saved yet.','intro');
  for(let r of rows){let sec=make(g,'section');make(sec,'h2',r.name);make(sec,'small',new Date(r.ts).toLocaleString('en-GB'));make(sec,'h3',['K','F','X','-'].map(k=>words[k]+' '+r.answers.filter(v=>v===k).length).join(' · '));
  if(r.overall)make(sec,'p',r.overall,'overall');let tab=make(sec,'table'),tr=make(tab,'tr');for(let h of ['Image','Choice','Note'])make(tr,'th',h);
  r.ids.forEach((id,i)=>{let s=byId.get(id);if(!s)return;let row=make(tab,'tr');link(make(row,'td'),title(s),reviewHref+'&view=pair-'+id);make(row,'td',words[r.answers[i]]);make(row,'td',r.notes[id]||'')})
@@ -150,19 +400,13 @@ function init(){
   document.addEventListener('click',e=>{let a=e.target.closest('a[href^="#"]');if(a&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey){e.preventDefault();go(a.hash.slice(1))}if(!e.target.closest('#files summary'))$('files').open=false});
  $('all').onclick=()=>fit(false);$('compare').onclick=()=>fit(true);$('next').onclick=()=>{let s=items.find(t=>verdict(t.id)==='-');if(s)go('pair-'+s.id)};
  window.addEventListener('popstate',()=>navigate(new URLSearchParams(location.hash.slice(1)).get('view')));
- for(let input of ['name','overall']){$(input).value=state[input];$(input).oninput=()=>{state[input]=$(input).value;persist()}}
+ for(let input of ['name','overall']){$(input).value=state[input];$(input).oninput=()=>{state[input]=$(input).value;persist(input)}}
  let entry=()=>({name:state.name.trim()||'Anonymous',ts:new Date().toISOString(),ids:keyOrder,answers:keyOrder.map(verdict),notes:state.notes,overall:state.overall});
- const sends=Array.from(document.querySelectorAll('.save'));
- for(let b of sends)b.onclick=async()=>{
- let r=JSON.parse(JSON.stringify(entry()));sends.forEach(x=>x.disabled=true);$('alert').textContent='';$('feedback').textContent='';$('notice').textContent='Sending…';
- try{await submit(r);let current=entry();current.ts=r.ts;let same=JSON.stringify(current)===JSON.stringify(r);$('feedback').textContent=same?'Sent':'';$('notice').textContent=same?'Answers sent.':'Previous answers sent. Tap Send answers for your latest changes.'}
- catch{$('feedback').textContent='';$('alert').textContent=$('notice').textContent='Could not confirm delivery. Check Results before retrying. Your draft is still here.'}
- finally{sends.forEach(x=>x.disabled=false)}
- };
+
  $('copy').onclick=async()=>{let r=entry(),t=['Venture Archives · V knit · Baggy trousers',r.name,...items.filter(s=>verdict(s.id)!=='-'||r.notes[s.id]).map(s=>title(s)+' · '+words[verdict(s.id)]+(r.notes[s.id]?' · '+r.notes[s.id]:'')),r.overall].join('\n');
  try{await navigator.clipboard.writeText(t);$('notice').textContent='Answers copied.';$('manual').hidden=true}catch{$('manual').value=t;$('manual').hidden=false;$('manual').select();$('notice').textContent='Copy the selected text below.'}};
  display();requestAnimationFrame(()=>navigate(new URLSearchParams(location.hash.slice(1)).get('view')))
 }
-if(results)await saved();else init();
+if(results)await saved();else {init();autoStart()}
 
 }
